@@ -51,6 +51,17 @@ class CheckinResultTests(unittest.TestCase):
         sleep.assert_not_called()
 
     @mock.patch('checkin.time.sleep')
+    def test_auth_error_stops_retry_immediately(self, sleep):
+        client = FakeClient([
+            {'code': -2, 'message': '没有权限'},
+            {'code': 0, 'message': 'Checkin! Got 15 Points'},
+        ])
+        result, success = checkin.checkin_with_retry(client, attempts=3, delay_seconds=1)
+        self.assertFalse(success)
+        self.assertEqual(client.calls, 1)
+        sleep.assert_not_called()
+
+    @mock.patch('checkin.time.sleep')
     def test_retry_stops_after_success(self, sleep):
         client = FakeClient([
             None,
@@ -72,6 +83,41 @@ class CookieTests(unittest.TestCase):
     def test_missing_configuration_returns_no_accounts(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(checkin.get_cookies(), [])
+
+    def test_devtools_multiline_merged_into_single_account(self):
+        raw = "_ga=GA1.1.123\n_gid=GA1.1.456\nkoa:sess=my_sess_val\nkoa:sess.sig=my_sig_val"
+        with mock.patch.dict(os.environ, {'GLADOS_COOKIE': raw}):
+            cookies = checkin.get_cookies()
+            self.assertEqual(len(cookies), 1)
+            self.assertEqual(cookies[0], 'koa:sess=my_sess_val; koa:sess.sig=my_sig_val')
+
+    def test_cookie_editor_json_array(self):
+        import json
+        raw = json.dumps([
+            {'name': '_ga', 'value': '123'},
+            {'name': 'koa:sess', 'value': 'sess123'},
+            {'name': 'koa:sess.sig', 'value': 'sig456'}
+        ])
+        with mock.patch.dict(os.environ, {'GLADOS_COOKIE': raw}):
+            cookies = checkin.get_cookies()
+            self.assertEqual(len(cookies), 1)
+            self.assertEqual(cookies[0], 'koa:sess=sess123; koa:sess.sig=sig456')
+
+    def test_multi_account_separated_by_ampersand(self):
+        raw = "koa:sess=s1; koa:sess.sig=g1 & koa:sess=s2; koa:sess.sig=g2"
+        with mock.patch.dict(os.environ, {'GLADOS_COOKIE': raw}):
+            cookies = checkin.get_cookies()
+            self.assertEqual(len(cookies), 2)
+            self.assertEqual(cookies[0], 'koa:sess=s1; koa:sess.sig=g1')
+            self.assertEqual(cookies[1], 'koa:sess=s2; koa:sess.sig=g2')
+
+    def test_multi_account_separated_by_newlines(self):
+        raw = "koa:sess=s1; koa:sess.sig=g1\nkoa:sess=s2; koa:sess.sig=g2"
+        with mock.patch.dict(os.environ, {'GLADOS_COOKIE': raw}):
+            cookies = checkin.get_cookies()
+            self.assertEqual(len(cookies), 2)
+            self.assertEqual(cookies[0], 'koa:sess=s1; koa:sess.sig=g1')
+            self.assertEqual(cookies[1], 'koa:sess=s2; koa:sess.sig=g2')
 
 
 class FakeGLaDOS:

@@ -50,6 +50,7 @@ jobs:
         run: python checkin.py
         timeout-minutes: 8
         env:
+          PYTHONUNBUFFERED: '1'
           GLADOS_COOKIE: ${{ secrets.GLADOS_COOKIE }}
           GLADOS_DOMAIN: ${{ vars.GLADOS_DOMAIN || 'https://glados.rocks' }}
           GLADOS_UA: ${{ secrets.GLADOS_UA }}
@@ -58,5 +59,5 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PUSH_LEVEL: ${{ vars.PUSH_LEVEL || 'fail_only' }}
           EXCHANGE_PLAN: ${{ vars.EXCHANGE_PLAN || 'plan500' }}
-          CHECKIN_MAX_ATTEMPTS: '3'
-          CHECKIN_RETRY_DELAY_SECONDS: '60'
+          CHECKIN_MAX_ATTEMPTS: '2'
+          CHECKIN_RETRY_DELAY_SECONDS: '10'

@@ -82,42 +82,120 @@ EXCHANGE_DISABLED_VALUES = ("", "off", "no", "none", "false", "0", "disabled")
 
 def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}")
+    print(f"[{ts}] {msg}", flush=True)
+
+def extract_single_account_cookie(text: str):
+    """从一段文本中提取单个账号的 Cookie，尽可能提取 koa:sess 和 koa:sess.sig"""
+    if not text:
+        return None
+    text = text.strip()
+
+    # JSON 格式: {"token": "..."}
+    if text.startswith('{'):
+        try:
+            token = json.loads(text).get('token')
+            return f'koa:sess={token}' if token else None
+        except Exception:
+            pass
+
+    # 单独的 JWT Token
+    if text.count('.') == 2 and '=' not in text and len(text) > 50:
+        return f'koa:sess={text}'
+
+    # 正则提取 koa:sess 和 koa:sess.sig
+    sess_match = re.search(r'koa:sess=([^\s;]+)', text)
+    sig_match = re.search(r'koa:sess\.sig=([^\s;]+)', text)
+
+    if sess_match:
+        sess = sess_match.group(1)
+        sig = sig_match.group(1) if sig_match else ''
+        return f'koa:sess={sess}' + (f'; koa:sess.sig={sig}' if sig else '')
+    elif sig_match:
+        return text
+
+    # Standard fallback
+    return text.replace('\n', '; ').strip()
+
+def parse_cookies(raw: str):
+    """
+    智能解析 GLADOS_COOKIE，全面支持：
+    1. 标准格式: koa:sess=xxx; koa:sess.sig=yyy
+    2. 多账号: 以 '&' 分隔，或者每个账号占一行（且各自包含 koa:sess）
+    3. 浏览器 DevTools / Cookie-Editor 多行复制（如 _ga, _gid, koa:sess, koa:sess.sig 分行）自动合并为单账号
+    4. Cookie-Editor 导出的 JSON 数组格式
+    5. 单独的 JWT 字符串 (eyJ...)
+    """
+    if not raw or not raw.strip():
+        return []
+    raw = raw.strip()
+
+    # 1. Cookie-Editor 导出的 JSON 数组格式
+    if raw.startswith('['):
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                cookie_map = {}
+                for item in items:
+                    if isinstance(item, dict) and 'name' in item and 'value' in item:
+                        cookie_map[item['name']] = item['value']
+                if 'koa:sess' in cookie_map:
+                    sess = cookie_map['koa:sess']
+                    sig = cookie_map.get('koa:sess.sig', '')
+                    c = f'koa:sess={sess}' + (f'; koa:sess.sig={sig}' if sig else '')
+                    return [c]
+        except Exception:
+            pass
+
+    # 2. 以 '&' 分隔的多账号
+    if '&' in raw:
+        chunks = [c.strip() for c in raw.split('&') if c.strip()]
+        result = []
+        for ch in chunks:
+            result.extend(parse_cookies(ch))
+        return result
+
+    # 3. 按行检查：判断是多行属于同一个账号，还是每行一个账号
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    sess_line_count = sum(
+        1 for line in lines
+        if 'koa:sess=' in line or (line.count('.') == 2 and '=' not in line and len(line) > 50)
+    )
+
+    if sess_line_count > 1:
+        # 存在多个包含有效 session 的行，说明是多账号
+        accounts = []
+        current = []
+        for line in lines:
+            if ('koa:sess=' in line or (line.count('.') == 2 and '=' not in line and len(line) > 50)) and current:
+                accounts.append('\n'.join(current))
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            accounts.append('\n'.join(current))
+
+        result = []
+        for acc in accounts:
+            parsed = extract_single_account_cookie(acc)
+            if parsed:
+                result.append(parsed)
+        return result
+
+    # 4. 单账号（即使多行也合并处理）
+    parsed = extract_single_account_cookie(raw)
+    return [parsed] if parsed else []
 
 def extract_cookie(raw: str):
-    """提取 Cookie，支持 Cookie-Editor 冒号格式"""
-    if not raw:
-        return None
-    raw = raw.strip()
-    
-    # Cookie-Editor 格式 (koa:sess=xxx; koa:sess.sig=yyy)
-    if 'koa:sess=' in raw or 'koa:sess.sig=' in raw:
-        return raw
-        
-    # JSON
-    if raw.startswith('{'):
-        try:
-            token = json.loads(raw).get('token')
-            return f'koa:sess={token}' if token else None
-        except (json.JSONDecodeError, AttributeError):
-            return None
-        
-    # JWT Token
-    if raw.count('.') == 2 and '=' not in raw and len(raw) > 50:
-        return 'koa:sess=' + raw
-        
-    # Standard
-    return raw
+    """提取 Cookie，向后兼容"""
+    res = parse_cookies(raw)
+    return res[0] if res else None
 
 def get_cookies():
     raw = os.environ.get("GLADOS_COOKIE", "")
     if not raw:
         log("❌ 未配置 GLADOS_COOKIE")
         return []
-    
-    # Split by enter or &
-    sep = '\n' if '\n' in raw else '&'
-    return [cookie for item in raw.split(sep) if (cookie := extract_cookie(item))]
+    return parse_cookies(raw)
 
 
 def is_normal_checkin_result(result):
@@ -137,7 +215,19 @@ def is_normal_checkin_result(result):
     return result.get('code') == 0
 
 
-def checkin_with_retry(client, attempts=3, delay_seconds=60):
+def is_auth_error(result):
+    """判断是否为认证/权限失效（此类错误重试无意义，应快速终止并提醒用户）"""
+    if not isinstance(result, dict):
+        return False
+    if result.get('code') in (-2, -1):
+        return True
+    msg = str(result.get('message', '')).lower()
+    if '没有权限' in msg or 'not authorized' in msg or 'permission denied' in msg:
+        return True
+    return False
+
+
+def checkin_with_retry(client, attempts=2, delay_seconds=10):
     """Retry transient/unknown check-in failures without sending duplicate alerts."""
     attempts = max(1, attempts)
     last_result = None
@@ -149,6 +239,10 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
 
         if last_result and (last_result.get('code') == 4 or last_result.get('reason') == 'device-mismatch'):
             log("⚠️ 检测到设备环境校验不匹配 (device-mismatch)，停止盲目重试。")
+            break
+
+        if is_auth_error(last_result):
+            log("❌ 检测到认证失败 (没有权限/Cookie已失效)，停止盲目重试。")
             break
 
         if attempt < attempts:
@@ -192,11 +286,11 @@ class GLaDOS:
                     # 表单提交交给 requests 自动设置 Content-Type，
                     # 手动预设 JSON 头会被兑换接口拒绝。
                     h.pop('Content-Type', None)
-                    resp = requests.post(url, headers=h, data=post_data, timeout=10)
+                    resp = requests.post(url, headers=h, data=post_data, timeout=(5, 10))
                 elif method == 'GET':
-                    resp = requests.get(url, headers=h, timeout=10)
+                    resp = requests.get(url, headers=h, timeout=(5, 10))
                 else:
-                    resp = requests.post(url, headers=h, json=post_data, timeout=10)
+                    resp = requests.post(url, headers=h, json=post_data, timeout=(5, 10))
 
                 if resp.status_code == 200:
                     self.domain = d  # 记录当前工作的域名
@@ -205,11 +299,13 @@ class GLaDOS:
                     # 检查服务端是否提示迁移到新域名（例如 "please checkin via https://glados.cloud"）
                     msg = str(payload.get('message', ''))
                     if 'please checkin via' in msg.lower():
-                        match = re.search(r'https?://[^\s\'"]+', msg)
+                        match = re.search(r'https?://[^/\s\'"]+', msg)
                         if match:
                             target_domain = match.group(0).rstrip('/')
-                            if target_domain not in self.domains:
-                                log(f"🔄 检测到域名跳转指引: {target_domain}，正在切换尝试...")
+                            if target_domain != d:
+                                log(f"🔄 检测到域名跳转指引: 从 {d} 切换到 {target_domain}...")
+                                if target_domain in self.domains:
+                                    self.domains.remove(target_domain)
                                 self.domains.insert(0, target_domain)
                                 return self.req(method, path, data, form, token_override)
 
@@ -398,8 +494,8 @@ def main():
         g = GLaDOS(cookie)
 
         # 1. Checkin
-        attempts = int(os.environ.get("CHECKIN_MAX_ATTEMPTS", "3"))
-        delay_seconds = int(os.environ.get("CHECKIN_RETRY_DELAY_SECONDS", "60"))
+        attempts = int(os.environ.get("CHECKIN_MAX_ATTEMPTS", "2"))
+        delay_seconds = int(os.environ.get("CHECKIN_RETRY_DELAY_SECONDS", "10"))
         res, is_success = checkin_with_retry(g, attempts, delay_seconds)
         msg = res.get('message', 'Failure') if res else "Network Error"
 
@@ -408,6 +504,15 @@ def main():
             log(f"   登录设备: {res.get('loginDevice', '-')} | 当前请求设备: {res.get('currentDevice', '-')}")
             log("   💡 建议：请在浏览器中退出并重新登录 glados.rocks，复制最新的 Cookie 到 GitHub Secrets；或在 Secrets 中添加 GLADOS_UA 设置为您的浏览器 User-Agent。")
             msg = f"{msg} (设备不匹配: 请重新登录获取最新 Cookie 或配置 GLADOS_UA)"
+        elif res and is_auth_error(res):
+            log("❌ GLaDOS 提示「没有权限」：说明当前 Cookie 已失效或已过期。")
+            log("   💡 解决步骤：")
+            log("      1. 在浏览器打开 https://glados.rocks/console/checkin 并登录")
+            log("      2. 按 F12 打开开发者工具 -> Network (网络) -> 刷新网页")
+            log("      3. 点击 status 或 checkin 请求，找到 Request Headers 中的 Cookie")
+            log("      4. 复制完整的 Cookie（确保包含 koa:sess 和 koa:sess.sig）")
+            log("      5. 更新到 GitHub 仓库 Settings -> Secrets and variables -> Actions -> GLADOS_COOKIE")
+            msg = f"{msg} (Cookie失效: 请更新 GLADOS_COOKIE)"
 
         # 2. Get Info (Refresh data)
         g.get_status()
