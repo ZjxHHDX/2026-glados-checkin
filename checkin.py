@@ -15,8 +15,10 @@
 import html
 import json
 import os
+import re
 import sys
 import time
+import urllib.parse
 from datetime import datetime
 
 import requests
@@ -27,23 +29,42 @@ if sys.platform.startswith('win'):
 
 # ================= 配置 =================
 
-# 域名优先级：Cloud 第一
-DOMAINS = [
-    "https://glados.cloud",
-    "https://glados.rocks", 
-    "https://glados.network",
-]
+# 默认 User-Agent (现代主流浏览器)
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+
+USER_AGENT = os.environ.get("GLADOS_UA", "").strip() or os.environ.get("USER_AGENT", "").strip() or DEFAULT_UA
 
 HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'User-Agent': USER_AGENT,
     'Content-Type': 'application/json;charset=UTF-8',
     'Accept': 'application/json, text/plain, */*',
 }
+
+def get_configured_domains():
+    pref = os.environ.get("GLADOS_DOMAIN", "").strip().rstrip('/')
+    base = [
+        "https://glados.rocks",
+        "https://glados.cloud",
+        "https://glados.network",
+    ]
+    if pref:
+        if not pref.startswith("http"):
+            pref = "https://" + pref
+        return [pref] + [d for d in base if d != pref]
+    return base
+
+DOMAINS = get_configured_domains()
 
 NORMAL_CHECKIN_MESSAGES = (
     "checkin! got",
     "checkin repeats! please try tomorrow",
     "today's observation logged",
+    "已签到",
+    "重复签到",
+    "请明天再来",
 )
 
 # 积分兑换计划 (#11)：消耗 points 积分兑换 days 天会员。
@@ -104,6 +125,9 @@ def is_normal_checkin_result(result):
     if not isinstance(result, dict):
         return False
 
+    if result.get('reason') == 'device-mismatch' or result.get('code') == 4:
+        return False
+
     message = str(result.get('message', '')).strip().lower()
     if any(marker in message for marker in NORMAL_CHECKIN_MESSAGES):
         return True
@@ -123,6 +147,10 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
         if is_normal_checkin_result(last_result):
             return last_result, True
 
+        if last_result and (last_result.get('code') == 4 or last_result.get('reason') == 'device-mismatch'):
+            log("⚠️ 检测到设备环境校验不匹配 (device-mismatch)，停止盲目重试。")
+            break
+
         if attempt < attempts:
             log(f"⚠️ 签到第 {attempt}/{attempts} 次失败，{delay_seconds} 秒后重试")
             time.sleep(max(0, delay_seconds))
@@ -134,7 +162,8 @@ def checkin_with_retry(client, attempts=3, delay_seconds=60):
 class GLaDOS:
     def __init__(self, cookie):
         self.cookie = cookie
-        self.domain = DOMAINS[0]
+        self.domains = list(DOMAINS)
+        self.domain = self.domains[0]
         self.email = "?"
         self.left_days = "?"
         self.points = "?"
@@ -143,9 +172,9 @@ class GLaDOS:
         self.exchange_result = ""
         self.plan = "?"
 
-    def req(self, method, path, data=None, form=False):
-        """带自动域名切换的请求；form=True 时以表单提交（兑换接口要求）"""
-        for d in DOMAINS:
+    def req(self, method, path, data=None, form=False, token_override=None):
+        """带自动域名切换与智能域名重定向的请求；form=True 时以表单提交（兑换接口要求）"""
+        for d in self.domains:
             try:
                 url = f"{d}{path}"
                 h = HEADERS.copy()
@@ -153,19 +182,38 @@ class GLaDOS:
                 h['Origin'] = d
                 h['Referer'] = f"{d}/console/checkin"
 
+                post_data = data
+                # 签到接口：按当前请求域名的 hostname 动态匹配 token（如 glados.rocks / glados.cloud）
+                if path == '/api/user/checkin' and not form:
+                    host = urllib.parse.urlparse(d).hostname or 'glados.rocks'
+                    post_data = {'token': token_override or host}
+
                 if form:
                     # 表单提交交给 requests 自动设置 Content-Type，
                     # 手动预设 JSON 头会被兑换接口拒绝。
                     h.pop('Content-Type', None)
-                    resp = requests.post(url, headers=h, data=data, timeout=10)
+                    resp = requests.post(url, headers=h, data=post_data, timeout=10)
                 elif method == 'GET':
                     resp = requests.get(url, headers=h, timeout=10)
                 else:
-                    resp = requests.post(url, headers=h, json=data, timeout=10)
+                    resp = requests.post(url, headers=h, json=post_data, timeout=10)
 
                 if resp.status_code == 200:
-                    self.domain = d # Remember working domain
-                    return resp.json()
+                    self.domain = d  # 记录当前工作的域名
+                    payload = resp.json()
+
+                    # 检查服务端是否提示迁移到新域名（例如 "please checkin via https://glados.cloud"）
+                    msg = str(payload.get('message', ''))
+                    if 'please checkin via' in msg.lower():
+                        match = re.search(r'https?://[^\s\'"]+', msg)
+                        if match:
+                            target_domain = match.group(0).rstrip('/')
+                            if target_domain not in self.domains:
+                                log(f"🔄 检测到域名跳转指引: {target_domain}，正在切换尝试...")
+                                self.domains.insert(0, target_domain)
+                                return self.req(method, path, data, form, token_override)
+
+                    return payload
                 log(f"⚠️ {d} 返回 HTTP {resp.status_code}")
             except (requests.RequestException, ValueError) as e:
                 log(f"⚠️ {d} 请求失败: {e}")
@@ -214,8 +262,8 @@ class GLaDOS:
         return False
 
     def checkin(self):
-        """执行签到"""
-        return self.req('POST', '/api/user/checkin', {'token': 'glados.cloud'})
+        """执行签到：自动适配当前域名的 token"""
+        return self.req('POST', '/api/user/checkin')
 
     def exchange(self, plan):
         """兑换会员天数：表单提交 planType (plan100/plan200/plan500)"""
@@ -354,6 +402,12 @@ def main():
         delay_seconds = int(os.environ.get("CHECKIN_RETRY_DELAY_SECONDS", "60"))
         res, is_success = checkin_with_retry(g, attempts, delay_seconds)
         msg = res.get('message', 'Failure') if res else "Network Error"
+
+        if res and (res.get('reason') == 'device-mismatch' or res.get('code') == 4):
+            log("⚠️ GLaDOS 检测到设备环境校验不匹配 (device-mismatch)")
+            log(f"   登录设备: {res.get('loginDevice', '-')} | 当前请求设备: {res.get('currentDevice', '-')}")
+            log("   💡 建议：请在浏览器中退出并重新登录 glados.rocks，复制最新的 Cookie 到 GitHub Secrets；或在 Secrets 中添加 GLADOS_UA 设置为您的浏览器 User-Agent。")
+            msg = f"{msg} (设备不匹配: 请重新登录获取最新 Cookie 或配置 GLADOS_UA)"
 
         # 2. Get Info (Refresh data)
         g.get_status()

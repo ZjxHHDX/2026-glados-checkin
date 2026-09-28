@@ -14,6 +14,8 @@ on:
         options:
           - manual
           - external
+  push:
+    branches: [main]
 
 concurrency:
   group: glados-checkin
@@ -24,7 +26,7 @@ permissions:
 
 jobs:
   checkin:
-    if: github.event_name == 'schedule' || inputs.dispatch_source == 'manual' || inputs.dispatch_source == 'external'
+    if: github.event_name == 'push' || github.event_name == 'schedule' || inputs.dispatch_source == 'manual' || inputs.dispatch_source == 'external'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -49,6 +51,8 @@ jobs:
         timeout-minutes: 8
         env:
           GLADOS_COOKIE: ${{ secrets.GLADOS_COOKIE }}
+          GLADOS_DOMAIN: ${{ vars.GLADOS_DOMAIN || 'https://glados.rocks' }}
+          GLADOS_UA: ${{ secrets.GLADOS_UA }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

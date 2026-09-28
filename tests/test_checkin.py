@@ -31,6 +31,25 @@ class CheckinResultTests(unittest.TestCase):
     def test_unknown_error_is_failure(self):
         self.assertFalse(checkin.is_normal_checkin_result({'code': 2, 'message': 'Cookie expired'}))
 
+    def test_device_mismatch_is_failure(self):
+        result = {'code': 4, 'reason': 'device-mismatch', 'message': 'Please login again'}
+        self.assertFalse(checkin.is_normal_checkin_result(result))
+
+    def test_chinese_messages_are_normal(self):
+        self.assertTrue(checkin.is_normal_checkin_result({'code': 1, 'message': '今日已签到，请明天再来'}))
+        self.assertTrue(checkin.is_normal_checkin_result({'code': 1, 'message': '重复签到'}))
+
+    @mock.patch('checkin.time.sleep')
+    def test_device_mismatch_stops_retry_immediately(self, sleep):
+        client = FakeClient([
+            {'code': 4, 'reason': 'device-mismatch', 'message': 'Please login again'},
+            {'code': 0, 'message': 'Checkin! Got 15 Points'},
+        ])
+        result, success = checkin.checkin_with_retry(client, attempts=3, delay_seconds=1)
+        self.assertFalse(success)
+        self.assertEqual(client.calls, 1)
+        sleep.assert_not_called()
+
     @mock.patch('checkin.time.sleep')
     def test_retry_stops_after_success(self, sleep):
         client = FakeClient([
