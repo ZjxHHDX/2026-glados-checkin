@@ -119,6 +119,25 @@ class CookieTests(unittest.TestCase):
             self.assertEqual(cookies[0], 'koa:sess=s1; koa:sess.sig=g1')
             self.assertEqual(cookies[1], 'koa:sess=s2; koa:sess.sig=g2')
 
+    def test_devtools_table_copied_with_tabs_and_quotes(self):
+        raw = (
+            'gld:sess\t"gld_12345"\n'
+            'gld:sess.sig\t"sig_123"\n'
+            'koa:sess\t"eyJsZWZ0IjoxfQ=="\n'
+            'koa:sess.sig\t"sig_456"'
+        )
+        with mock.patch.dict(os.environ, {'GLADOS_COOKIE': raw}):
+            cookies = checkin.get_cookies()
+            self.assertEqual(len(cookies), 1)
+            c = cookies[0]
+            self.assertIn('koa:sess=eyJsZWZ0IjoxfQ==', c)
+            self.assertIn('koa:sess.sig=sig_456', c)
+            self.assertIn('gld:sess=gld_12345', c)
+            self.assertIn('gld:sess.sig=sig_123', c)
+            self.assertNotIn('\n', c)
+            self.assertNotIn('\t', c)
+            self.assertNotIn('"', c)
+
 
 class FakeGLaDOS:
     def __init__(self, points, exchange_response):

@@ -84,45 +84,75 @@ def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
 
-def extract_single_account_cookie(text: str):
-    """从一段文本中提取单个账号的 Cookie，尽可能提取 koa:sess 和 koa:sess.sig"""
+def parse_cookie_chunk(text: str):
+    """从一段文本中提取账号的 Cookie，支持 DevTools 表格复制、键值对及 JSON"""
     if not text:
         return None
     text = text.strip()
 
-    # JSON 格式: {"token": "..."}
+    # Case A: JSON 格式 {"token": "..."}
     if text.startswith('{'):
         try:
-            token = json.loads(text).get('token')
-            return f'koa:sess={token}' if token else None
+            d = json.loads(text)
+            if 'token' in d:
+                return f"koa:sess={d['token']}"
         except Exception:
             pass
 
-    # 单独的 JWT Token
-    if text.count('.') == 2 and '=' not in text and len(text) > 50:
-        return f'koa:sess={text}'
+    # Case B: 单独的 JWT Token (eyJ...)
+    if text.count('.') == 2 and '=' not in text and '\t' not in text and '\n' not in text and len(text) > 50:
+        return f"koa:sess={text.strip()}"
 
-    # 正则提取 koa:sess 和 koa:sess.sig
-    sess_match = re.search(r'koa:sess=([^\s;]+)', text)
-    sig_match = re.search(r'koa:sess\.sig=([^\s;]+)', text)
+    # Case C: 键值对提取（支持制表符 \t、等号 =、冒号 : 或换行/分号分割）
+    raw_items = re.split(r'[\r\n;]+', text)
+    cookie_dict = {}
 
-    if sess_match:
-        sess = sess_match.group(1)
-        sig = sig_match.group(1) if sig_match else ''
-        return f'koa:sess={sess}' + (f'; koa:sess.sig={sig}' if sig else '')
-    elif sig_match:
-        return text
+    for item in raw_items:
+        item = item.strip()
+        if not item:
+            continue
 
-    # Standard fallback
-    return text.replace('\n', '; ').strip()
+        k, v = None, None
+        if '\t' in item:
+            parts = item.split('\t')
+            if len(parts) >= 2:
+                k, v = parts[0].strip(), parts[1].strip()
+        elif '=' in item:
+            parts = item.split('=', 1)
+            k, v = parts[0].strip(), parts[1].strip()
+        elif ':' in item and not (item.startswith('koa:') or item.startswith('gld:')):
+            parts = item.split(':', 1)
+            k, v = parts[0].strip(), parts[1].strip()
+        else:
+            m = re.match(r'^([a-zA-Z0-9_:\.\-]+)[\s:=]+(.*)$', item)
+            if m:
+                k, v = m.group(1).strip(), m.group(2).strip()
+
+        if k and v:
+            v = v.strip('"').strip("'").strip()
+            if '\t' in v:
+                v = v.split('\t')[0].strip('"').strip("'").strip()
+            cookie_dict[k] = v
+
+    if cookie_dict:
+        # 优先保留 GLaDOS 相关的认证 Cookie（过滤掉无关的 _ga, _gid 等追踪 Cookie）
+        relevant_keys = [k for k in cookie_dict if 'koa:' in k or 'gld:' in k]
+        if relevant_keys:
+            pairs = [f"{k}={cookie_dict[k]}" for k in relevant_keys]
+        else:
+            pairs = [f"{k}={v}" for k, v in cookie_dict.items()]
+        return '; '.join(pairs)
+
+    # 兜底清理非法字符
+    return text.replace('\r', '').replace('\n', '; ').replace('\t', ' ').strip()
 
 def parse_cookies(raw: str):
     """
     智能解析 GLADOS_COOKIE，全面支持：
     1. 标准格式: koa:sess=xxx; koa:sess.sig=yyy
-    2. 多账号: 以 '&' 分隔，或者每个账号占一行（且各自包含 koa:sess）
-    3. 浏览器 DevTools / Cookie-Editor 多行复制（如 _ga, _gid, koa:sess, koa:sess.sig 分行）自动合并为单账号
-    4. Cookie-Editor 导出的 JSON 数组格式
+    2. 浏览器 DevTools Application -> Cookies 表格多行复制 (含制表符 \t、引号等)
+    3. Cookie-Editor 导出的 JSON 数组格式
+    4. 多账号: 以 '&' 分隔，或者多行多账号配置
     5. 单独的 JWT 字符串 (eyJ...)
     """
     if not raw or not raw.strip():
@@ -137,12 +167,11 @@ def parse_cookies(raw: str):
                 cookie_map = {}
                 for item in items:
                     if isinstance(item, dict) and 'name' in item and 'value' in item:
-                        cookie_map[item['name']] = item['value']
-                if 'koa:sess' in cookie_map:
-                    sess = cookie_map['koa:sess']
-                    sig = cookie_map.get('koa:sess.sig', '')
-                    c = f'koa:sess={sess}' + (f'; koa:sess.sig={sig}' if sig else '')
-                    return [c]
+                        cookie_map[item['name']] = str(item['value']).strip('"').strip("'")
+                relevant_keys = [k for k in cookie_map if 'koa:' in k or 'gld:' in k]
+                if relevant_keys:
+                    pairs = [f"{k}={cookie_map[k]}" for k in relevant_keys]
+                    return ['; '.join(pairs)]
         except Exception:
             pass
 
@@ -156,17 +185,21 @@ def parse_cookies(raw: str):
 
     # 3. 按行检查：判断是多行属于同一个账号，还是每行一个账号
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    sess_line_count = sum(
+    koa_count = sum(
         1 for line in lines
-        if 'koa:sess=' in line or (line.count('.') == 2 and '=' not in line and len(line) > 50)
+        if re.search(r'koa:sess(?!\.sig)', line) or (line.count('.') == 2 and len(line) > 50 and '=' not in line and '\t' not in line)
     )
 
-    if sess_line_count > 1:
-        # 存在多个包含有效 session 的行，说明是多账号
+    if koa_count > 1:
+        # 存在多个独立 session 的行，说明是多账号
         accounts = []
         current = []
         for line in lines:
-            if ('koa:sess=' in line or (line.count('.') == 2 and '=' not in line and len(line) > 50)) and current:
+            is_new_account = bool(
+                re.search(r'koa:sess(?!\.sig)', line) or
+                (line.count('.') == 2 and len(line) > 50 and '=' not in line and '\t' not in line)
+            )
+            if is_new_account and current and any(re.search(r'koa:sess(?!\.sig)', c) for c in current):
                 accounts.append('\n'.join(current))
                 current = [line]
             else:
@@ -176,13 +209,13 @@ def parse_cookies(raw: str):
 
         result = []
         for acc in accounts:
-            parsed = extract_single_account_cookie(acc)
+            parsed = parse_cookie_chunk(acc)
             if parsed:
                 result.append(parsed)
         return result
 
     # 4. 单账号（即使多行也合并处理）
-    parsed = extract_single_account_cookie(raw)
+    parsed = parse_cookie_chunk(raw)
     return [parsed] if parsed else []
 
 def extract_cookie(raw: str):
@@ -272,7 +305,7 @@ class GLaDOS:
             try:
                 url = f"{d}{path}"
                 h = HEADERS.copy()
-                h['Cookie'] = self.cookie
+                h['Cookie'] = str(self.cookie or '').replace('\r', '').replace('\n', '; ').strip()
                 h['Origin'] = d
                 h['Referer'] = f"{d}/console/checkin"
 
